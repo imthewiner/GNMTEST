@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNM · 3D 角色素材预览</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #0d1117; color: #c9d1d9; display: flex; height: 100vh; overflow: hidden; }
+  #panel { width: 320px; flex: 0 0 320px; padding: 14px; overflow-y: auto;
+           background: #161b22; border-right: 1px solid #30363d; }
+  #panel h1 { font-size: 15px; margin: 0 0 4px; color: #e6edf3; }
+  #panel .sub { color: #8b949e; font-size: 12px; margin-bottom: 12px; }
+  label.row { display: block; margin: 10px 0 4px; color: #8b949e; font-size: 12px; }
+  select, button { width: 100%; padding: 7px 8px; border-radius: 6px; border: 1px solid #30363d;
+                   background: #0d1117; color: #c9d1d9; font: inherit; }
+  button { background: #238636; border-color: #2ea043; color: #fff; cursor: pointer; margin-top: 10px; }
+  button.secondary { background: #21262d; border-color: #30363d; color: #c9d1d9; }
+  button:hover { filter: brightness(1.15); }
+  .chk { display: flex; align-items: center; gap: 6px; margin: 6px 0; color: #c9d1d9; }
+  .chk input { width: auto; }
+  #info { margin-top: 12px; padding: 9px; border: 1px solid #30363d; border-radius: 6px;
+          background: #0d1117; font-size: 12px; white-space: pre-wrap; color: #8b949e; }
+  #info b { color: #e6edf3; }
+  #morphs { margin-top: 14px; border-top: 1px solid #30363d; padding-top: 10px; }
+  #morphs h2 { font-size: 12px; margin: 0 0 8px; color: #8b949e; font-weight: 600; }
+  .morph { margin-bottom: 7px; }
+  .morph .lab { display: flex; justify-content: space-between; font-size: 11px; color: #8b949e; }
+  .morph input[type=range] { width: 100%; height: 16px; }
+  #stage { flex: 1; position: relative; }
+  canvas { display: block; }
+  #hud { position: absolute; left: 10px; bottom: 10px; font-size: 12px; color: #8b949e;
+         background: rgba(13,17,23,.75); padding: 5px 9px; border-radius: 5px; }
+  #err { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); max-width: 70%;
+         background: #3d1418; border: 1px solid #f85149; color: #ffb3b8; padding: 8px 12px;
+         border-radius: 6px; font-size: 12px; display: none; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>3D 角色素材预览</h1>
+  <div class="sub">webcam_demo/avatars · 只做加载与表情通道验证</div>
+
+  <label class="row">选择模型</label>
+  <select id="modelSel"></select>
+
+  <button id="loadBtn">加载</button>
+  <button id="resetBtn" class="secondary">重置视角</button>
+  <button id="diagBtn" class="secondary">像素自检（证明画出来了）</button>
+
+  <div class="chk"><input type="checkbox" id="spin" checked><label for="spin">自动旋转</label></div>
+  <div class="chk"><input type="checkbox" id="bones"><label for="bones">显示骨骼</label></div>
+
+  <div id="info">未加载</div>
+
+  <div id="morphs" style="display:none">
+    <h2>Morph / 表情通道</h2>
+    <div id="morphList"></div>
+  </div>
+</div>
+
+<div id="stage">
+  <div id="err"></div>
+  <div id="hud">拖拽旋转 · 滚轮缩放</div>
+</div>
+
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/GLTFLoader.js"></script>
+<script>
+(function () {
+  var stage = document.getElementById('stage');
+  var errBox = document.getElementById('err');
+  var infoEl = document.getElementById('info');
+  var sel = document.getElementById('modelSel');
+  var morphsBox = document.getElementById('morphs');
+  var morphList = document.getElementById('morphList');
+  var hud = document.getElementById('hud');
+
+  var renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(stage.clientWidth, stage.clientHeight);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  stage.appendChild(renderer.domElement);
+
+  var scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0d1117);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 1.1));
+  var key = new THREE.DirectionalLight(0xffffff, 1.4); key.position.set(1.4, 2.2, 2.0); scene.add(key);
+  var fill = new THREE.DirectionalLight(0x99bbff, 0.6); fill.position.set(-2, 0.6, -1.5); scene.add(fill);
+  scene.add(new THREE.GridHelper(4, 16, 0x30363d, 0x21262d));
+
+  var camera = new THREE.PerspectiveCamera(35, stage.clientWidth / stage.clientHeight, 0.01, 200);
+  camera.position.set(0, 0.4, 2.2);
+
+  // 极简轨道控制（避免再引 OrbitControls，r134 的写法在 examples/js 里也能用，但这里保持零依赖）
+  var orbit = { yaw: 0.35, pitch: 0.12, dist: 2.4, target: new THREE.Vector3(0, 0.4, 0), drag: false, px: 0, py: 0 };
+  function applyCam() {
+    orbit.pitch = Math.max(-1.35, Math.min(1.35, orbit.pitch));
+    var cp = Math.cos(orbit.pitch);
+    camera.position.set(
+      orbit.target.x + orbit.dist * cp * Math.sin(orbit.yaw),
+      orbit.target.y + orbit.dist * Math.sin(orbit.pitch),
+      orbit.target.z + orbit.dist * cp * Math.cos(orbit.yaw));
+    camera.lookAt(orbit.target);
+  }
+  applyCam();
+
+  var dom = renderer.domElement;
+  dom.addEventListener('pointerdown', function (e) { orbit.drag = true; orbit.px = e.clientX; orbit.py = e.clientY; });
+  window.addEventListener('pointerup', function () { orbit.drag = false; });
+  window.addEventListener('pointermove', function (e) {
+    if (!orbit.drag) return;
+    orbit.yaw -= (e.clientX - orbit.px) * 0.008;
+    orbit.pitch += (e.clientY - orbit.py) * 0.006;
+    orbit.px = e.clientX; orbit.py = e.clientY; applyCam();
+  });
+  dom.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    orbit.dist *= Math.exp(e.deltaY * 0.0012);
+    orbit.dist = Math.max(0.15, Math.min(12, orbit.dist));
+    applyCam();
+  }, { passive: false });
+
+  var current = null, skeletonHelper = null, mixer = null, clock = new THREE.Clock();
+
+  function showErr(msg) { errBox.style.display = 'block'; errBox.textContent = msg; }
+  function clearErr() { errBox.style.display = 'none'; }
+
+  var loader = new THREE.GLTFLoader();
+
+  function fitCamera(obj) {
+    var box = new THREE.Box3().setFromObject(obj);
+    if (box.isEmpty()) return;
+    var size = box.getSize(new THREE.Vector3());
+    var center = box.getCenter(new THREE.Vector3());
+    var maxDim = Math.max(size.x, size.y, size.z) || 1;
+    var fovRad = camera.fov * Math.PI / 180;
+    var dist = (maxDim / 2) / Math.tan(fovRad / 2) * 1.55;
+    orbit.target.copy(center);
+    orbit.dist = dist;
+    applyCam();
+  }
+
+  function clearScene() {
+    if (current) {
+      current.traverse(function (o) { if (o.material) { o.material.dispose && o.material.dispose(); } });
+      scene.remove(current);
+      current = null;
+    }
+    if (skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
+    if (mixer) { mixer.stopAllAction(); mixer = null; }
+    morphList.innerHTML = '';
+    morphsBox.style.display = 'none';
+  }
+
+  function collectMorphs(root) {
+    var out = [];
+    root.traverse(function (o) {
+      if (!o.isMesh && !o.isSkinnedMesh) return;
+      var dict = o.morphTargetDictionary, infl = o.morphTargetInfluences;
+      if (!dict || !infl) return;
+      Object.keys(dict).forEach(function (k) {
+        out.push({ mesh: o, key: k, index: dict[k], label: (o.name ? o.name + '.' : '') + k });
+      });
+    });
+    return out;
+  }
+
+  function buildMorphUI(list) {
+    if (!list.length) { morphsBox.style.display = 'none'; return; }
+    morphsBox.style.display = 'block';
+    list.slice(0, 60).forEach(function (m) {
+      var wrap = document.createElement('div'); wrap.className = 'morph';
+      var lab = document.createElement('div'); lab.className = 'lab';
+      var n = document.createElement('span'); n.textContent = m.label;
+      var v = document.createElement('span'); v.textContent = '0.00';
+      lab.appendChild(n); lab.appendChild(v);
+      var sl = document.createElement('input');
+      sl.type = 'range'; sl.min = '0'; sl.max = '1'; sl.step = '0.01'; sl.value = '0';
+      sl.addEventListener('input', function () {
+        m.mesh.morphTargetInfluences[m.index] = parseFloat(sl.value);
+        v.textContent = parseFloat(sl.value).toFixed(2);
+      });
+      wrap.appendChild(lab); wrap.appendChild(sl);
+      m.slider = sl; m.valEl = v;
+      morphList.appendChild(wrap);
+    });
+    if (list.length > 60) {
+      var more = document.createElement('div');
+      more.style.cssText = 'font-size:11px;color:#8b949e';
+      more.textContent = '（共 ' + list.length + ' 个通道，只列出前 60 个）';
+      morphList.appendChild(more);
+    }
+  }
+
+  // URL 直给表情：?morph=Surprised:1,Joy:0.6 —— 用于无人值守截图/回归验证
+  function applyMorphParams(list) {
+    var q = new URLSearchParams(location.search).get('morph');
+    if (!q) return;
+    q.split(',').forEach(function (pair) {
+      var kv = pair.split(':');
+      var sub = kv[0].trim(), val = parseFloat(kv[1] || '1');
+      if (!sub || isNaN(val)) return;
+      list.forEach(function (m) {
+        if (m.key.indexOf(sub) >= 0) {
+          m.mesh.morphTargetInfluences[m.index] = val;
+          if (m.slider) { m.slider.value = String(val); }
+          if (m.valEl) { m.valEl.textContent = val.toFixed(2); }
+        }
+      });
+    });
+  }
+
+  function loadModel(file) {
+    clearErr(); clearScene();
+    infoEl.textContent = '加载中：' + file + ' …';
+    hud.textContent = '加载中…';
+    var t0 = performance.now();
+    loader.load('/avatars/' + encodeURIComponent(file), function (gltf) {
+      var root = gltf.scene || gltf.scenes[0];
+      scene.add(root);
+      current = root;
+
+      var verts = 0, meshes = 0, skinned = 0, bones = 0;
+      root.traverse(function (o) {
+        if (o.isMesh || o.isSkinnedMesh) {
+          meshes++;
+          if (o.isSkinnedMesh) { skinned++; bones = Math.max(bones, o.skeleton.bones.length); }
+          if (o.geometry && o.geometry.attributes.position) verts += o.geometry.attributes.position.count;
+          // 未知扩展（MToon 等）在 r134 会退化成 Standard 材质，双面显示避免破面
+          var mats = Array.isArray(o.material) ? o.material : [o.material];
+          mats.forEach(function (mm) {
+            if (!mm) return;
+            mm.side = THREE.DoubleSide;
+            if (mm.map) mm.map.encoding = THREE.sRGBEncoding;
+          });
+        }
+      });
+
+      var morphs = collectMorphs(root);
+      buildMorphUI(morphs);
+      applyMorphParams(morphs);
+
+      if (gltf.animations && gltf.animations.length) {
+        mixer = new THREE.AnimationMixer(root);
+        mixer.clipAction(gltf.animations[0]).play();
+      }
+
+      if (document.getElementById('bones').checked && skinned) {
+        skeletonHelper = new THREE.SkeletonHelper(root);
+        skeletonHelper.material.linewidth = 1;
+        scene.add(skeletonHelper);
+      }
+
+      fitCamera(root);
+      var ms = Math.round(performance.now() - t0);
+      infoEl.innerHTML = '<b>' + file + '</b>\n'
+        + '网格 ' + meshes + ' 个（蒙皮 ' + skinned + '）\n'
+        + '顶点 ' + verts.toLocaleString() + '\n'
+        + '骨骼 ' + (bones || '无') + '\n'
+        + 'Morph 通道 ' + morphs.length + '\n'
+        + '动画 ' + ((gltf.animations || []).length) + ' 段\n'
+        + '加载 ' + ms + ' ms';
+      hud.textContent = '网格 ' + verts.toLocaleString() + ' 顶点 · ' + morphs.length + ' morph · 拖拽旋转';
+    }, function (ev) {
+      if (ev.total) hud.textContent = '下载 ' + Math.round(ev.loaded / ev.total * 100) + '%';
+    }, function (e) {
+      var msg = '加载失败：' + (e && (e.message || e)) + '\n'
+        + '可能是文件路径不对，或该 .vrm 里用了 r134 不认识的材质扩展（几何仍应能显示）。';
+      showErr(msg);
+      infoEl.textContent = msg;
+      hud.textContent = '加载失败';
+    });
+  }
+
+  function boot() {
+    fetch('/avatars/manifest.json', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (m) {
+        var list = (m.models || []).filter(function (x) { return /\.(glb|vrm)$/i.test(x.file); });
+        sel.innerHTML = '';
+        list.forEach(function (x) {
+          var o = document.createElement('option');
+          o.value = x.file;
+          o.textContent = x.name + '  (' + x.size_kb + 'KB)';
+          sel.appendChild(o);
+        });
+        var want = new URLSearchParams(location.search).get('m');
+        if (want) { sel.value = want; }
+        if (new URLSearchParams(location.search).get('spin') === '0') {
+          document.getElementById('spin').checked = false;
+        }
+        loadModel(sel.value);
+      })
+      .catch(function (e) {
+        showErr('读取 /avatars/manifest.json 失败：' + e.message);
+        infoEl.textContent = '清单读取失败，检查 server.py 是否已加 /avatars/ 路由。';
+      });
+  }
+
+  document.getElementById('loadBtn').addEventListener('click', function () { loadModel(sel.value); });
+  document.getElementById('diagBtn').addEventListener('click', function () {
+    var d = window.__gnm.diag();
+    var txt = 'DIAG ' + JSON.stringify(d);
+    infoEl.textContent = txt;
+    hud.textContent = '覆盖 ' + (d.coverage * 100).toFixed(1) + '% · 三角形 ' + d.tris + ' · draw calls ' + d.calls;
+  });
+  document.getElementById('resetBtn').addEventListener('click', function () { if (current) fitCamera(current); });
+  document.getElementById('bones').addEventListener('change', function (e) {
+    if (!e.target.checked && skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
+    else if (e.target.checked && current) { skeletonHelper = new THREE.SkeletonHelper(current); scene.add(skeletonHelper); }
+  });
+
+  function tick() {
+    requestAnimationFrame(tick);
+    var dt = clock.getDelta();
+    // 自愈：标签页一开始不可见（clientWidth=0）时初始化成 1x1，这里每帧校正回来
+    var w = stage.clientWidth, h = stage.clientHeight;
+    if (w > 0 && h > 0 && (renderer.domElement.width !== Math.floor(w * renderer.getPixelRatio()) ||
+                           renderer.domElement.height !== Math.floor(h * renderer.getPixelRatio()))) {
+      camera.aspect = w / h; camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+    if (mixer) mixer.update(dt);
+    if (current && document.getElementById('spin').checked) current.rotation.y += dt * 0.5;
+    renderer.render(scene, camera);
+  }
+
+  window.addEventListener('resize', function () {
+    var w = stage.clientWidth, h = stage.clientHeight;
+    camera.aspect = w / h; camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+  });
+
+  // 诊断钩子：无截图环境下也能证明「模型真的被画出来了」
+  // 用法：window.__gnm.diag() -> {w,h,coverage,bbox,tris,calls,...}
+  window.__gnm = {
+    diag: function () {
+      renderer.render(scene, camera);
+      var gl = renderer.getContext();
+      var w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+      var px = new Uint8Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      var non = 0, minY = 1e9, maxY = -1, minX = 1e9, maxX = -1;
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          var i = (y * w + x) * 4;
+          var d = Math.abs(px[i] - 13) + Math.abs(px[i + 1] - 17) + Math.abs(px[i + 2] - 23);
+          if (d > 24) {
+            non++;
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (y > maxY) maxY = y;
+          }
+        }
+      }
+      return { w: w, h: h, nonBg: non, coverage: +(non / (w * h)).toFixed(4),
+               bbox: non ? [minX, minY, maxX, maxY] : null,
+               tris: renderer.info.render.triangles, calls: renderer.info.render.calls,
+               glError: gl.getError(), hasModel: !!current };
+    },
+    setMorph: function (sub, v) {
+      var n = 0;
+      if (!current) return 0;
+      current.traverse(function (o) {
+        var d = o.morphTargetDictionary, inf = o.morphTargetInfluences;
+        if (!d || !inf) return;
+        Object.keys(d).forEach(function (k) {
+          if (k.indexOf(sub) >= 0) { inf[d[k]] = v; n++; }
+        });
+      });
+      return n;
+    }
+  };
+
+  boot();
+  tick();
+})();
+</script>
+</body>
+</html>

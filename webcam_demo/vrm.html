@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNM · 摄像头驱动 3D 角色（VRM）</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #0b0e13; color: #c9d1d9; display: flex; height: 100vh; overflow: hidden; }
+  #panel { width: 332px; flex: 0 0 332px; padding: 14px; overflow-y: auto;
+           background: #12161d; border-right: 1px solid #262d38; }
+  #panel h1 { font-size: 15px; margin: 0 0 3px; color: #e6edf3; }
+  .sub { color: #8b949e; font-size: 12px; margin-bottom: 10px; }
+  label.row { display: block; margin: 9px 0 3px; color: #8b949e; font-size: 12px; }
+  select, button { width: 100%; padding: 7px 8px; border-radius: 6px; border: 1px solid #2a3341;
+                   background: #0e131a; color: #c9d1d9; font: inherit; }
+  button { background: #1f6feb; border-color: #2f81f7; color: #fff; cursor: pointer; margin-top: 8px; }
+  button.ghost { background: #1a2029; border-color: #2a3341; color: #c9d1d9; }
+  button:disabled { opacity: .5; cursor: default; }
+  .chk { display: flex; align-items: center; gap: 6px; margin: 7px 0; }
+  .chk input { width: auto; }
+  #video { width: 100%; border-radius: 6px; margin-top: 8px; background: #000; display: none; }
+  #status { margin-top: 10px; padding: 8px; border: 1px solid #2a3341; border-radius: 6px;
+            background: #0e131a; font-size: 12px; color: #8b949e; white-space: pre-wrap; }
+  #status b { color: #e6edf3; }
+  .bar { height: 4px; background: #1a2029; border-radius: 2px; margin-top: 4px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: #2f81f7; width: 0; }
+  #stage { flex: 1; position: relative; }
+  canvas { display: block; }
+  #hud { position: absolute; left: 10px; bottom: 10px; font-size: 12px; color: #8b949e;
+         background: rgba(11,14,19,.8); padding: 6px 10px; border-radius: 5px; white-space: pre; }
+  #err { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); max-width: 72%;
+         background: #3d1418; border: 1px solid #f85149; color: #ffb3b8; padding: 9px 13px;
+         border-radius: 6px; font-size: 12px; display: none; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>摄像头 → 3D 角色</h1>
+  <div class="sub">GNM 预测头部姿态与表情，重定向到 VRM 角色的骨骼与 blendshape
+    <br><a href="/" style="color:#2f81f7">← 返回 GNM 头部网格页</a></div>
+
+  <label class="row">角色模型</label>
+  <select id="modelSel"></select>
+
+  <button id="camBtn">开启摄像头</button>
+  <button id="sampleBtn" class="ghost">用内置样例图跑一次</button>
+  <button id="calBtn" class="ghost">校准中性表情</button>
+  <button id="diagBtn" class="ghost">自检（骨骼/表情映射）</button>
+
+  <video id="video" playsinline muted></video>
+
+  <div class="chk"><input type="checkbox" id="spin"><label for="spin">角色自动旋转</label></div>
+  <div class="chk"><input type="checkbox" id="showBones"><label for="showBones">显示骨骼</label></div>
+  <div class="chk"><input type="checkbox" id="exprExtra"><label for="exprExtra">驱动微笑/难过（实验，容易过头）</label></div>
+
+  <label class="row">头部增益 <b id="vGain">1.0×</b></label>
+  <input type="range" id="gain" min="0" max="2.5" step="0.05" value="1">
+  <label class="row">表情强度 <b id="vExpr">1.0×</b></label>
+  <input type="range" id="expr" min="0" max="2" step="0.05" value="1">
+  <label class="row">平滑 <b id="vSmooth">0.35</b></label>
+  <input type="range" id="smooth" min="0.05" max="1" step="0.05" value="0.8">
+
+  <div id="status">未开始</div>
+</div>
+
+<div id="stage">
+  <div id="err"></div>
+  <div id="hud">拖拽旋转 · 滚轮缩放</div>
+</div>
+
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/GLTFLoader.js"></script>
+<script>
+(function () {
+  const Q = new URLSearchParams(location.search);
+  const stage = document.getElementById('stage');
+  const errBox = document.getElementById('err');
+  const statusEl = document.getElementById('status');
+  const hud = document.getElementById('hud');
+  const video = document.getElementById('video');
+
+  function showErr(m) { errBox.style.display = 'block'; errBox.textContent = m; }
+  function clearErr() { errBox.style.display = 'none'; }
+
+  // ---------- three 基础 ----------
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(stage.clientWidth || 800, stage.clientHeight || 600);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  stage.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b0e13);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.25));
+  const key = new THREE.DirectionalLight(0xffffff, 1.3); key.position.set(1.2, 2.2, 1.8); scene.add(key);
+  const fill = new THREE.DirectionalLight(0xaaccff, 0.55); fill.position.set(-1.8, 0.8, -1.2); scene.add(fill);
+  const grid = new THREE.GridHelper(4, 16, 0x223040, 0x1a222c);
+  scene.add(grid);
+
+  const camera = new THREE.PerspectiveCamera(35, (stage.clientWidth || 800) / (stage.clientHeight || 600), 0.01, 100);
+  // VRM 0.x 角色面向 -Z，默认把相机放到 -Z 一侧，才看得到正脸
+  const orbit = { yaw: Math.PI * 0.94, pitch: 0.06, dist: 3.0, target: new THREE.Vector3(0, 0.85, 0), drag: false, px: 0, py: 0 };
+  function applyCam() {
+    orbit.pitch = Math.max(-1.2, Math.min(1.2, orbit.pitch));
+    const cp = Math.cos(orbit.pitch);
+    camera.position.set(
+      orbit.target.x + orbit.dist * cp * Math.sin(orbit.yaw),
+      orbit.target.y + orbit.dist * Math.sin(orbit.pitch),
+      orbit.target.z + orbit.dist * cp * Math.cos(orbit.yaw));
+    camera.lookAt(orbit.target);
+  }
+  applyCam();
+  const dom = renderer.domElement;
+  dom.addEventListener('pointerdown', e => { orbit.drag = true; orbit.px = e.clientX; orbit.py = e.clientY; });
+  window.addEventListener('pointerup', () => { orbit.drag = false; });
+  window.addEventListener('pointermove', e => {
+    if (!orbit.drag) return;
+    orbit.yaw -= (e.clientX - orbit.px) * 0.008;
+    orbit.pitch += (e.clientY - orbit.py) * 0.006;
+    orbit.px = e.clientX; orbit.py = e.clientY; applyCam();
+  });
+  dom.addEventListener('wheel', e => {
+    e.preventDefault();
+    orbit.dist = Math.max(0.4, Math.min(12, orbit.dist * Math.exp(e.deltaY * 0.0012)));
+    applyCam();
+  }, { passive: false });
+  window.addEventListener('resize', () => {
+    const w = stage.clientWidth, h = stage.clientHeight;
+    if (w > 0 && h > 0) { camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h); }
+  });
+
+  // ---------- 角色与重定向表 ----------
+  const AV = {
+    root: null, bones: {},       // preset 名(hips/head/neck...) -> Object3D
+    preset: {},                  // VRM 表情 preset -> [{mesh, index, weight}]
+    baseQuat: {},                // 骨骼静止姿态（VRM 骨骼自带 rest 旋转，不能直接覆盖）
+    morphMeshes: [],
+  };
+  const loader = new THREE.GLTFLoader();
+
+  function idxToObjectMap(parser) {
+    const byNode = new Map(), byMesh = new Map();
+    parser.associations.forEach((ref, obj) => {
+      if (!obj || !ref) return;
+      if (ref.nodes !== undefined) byNode.set(ref.nodes, obj);
+      if (ref.meshes !== undefined) byMesh.set(ref.meshes, obj);
+    });
+    return { byNode, byMesh };
+  }
+
+  function buildRetargetMaps(gltf) {
+    const json = gltf.parser.json || {};
+    const { byNode, byMesh } = idxToObjectMap(gltf.parser);
+    AV.bones = {};
+    AV.preset = {};
+    AV.morphMeshes = [];
+
+    // 1) humanoid 骨骼：VRM 1.0 在 VRMC_vrm，0.x 在 VRM
+    const vrm1 = (json.extensions || {}).VRMC_vrm;
+    const vrm0 = (json.extensions || {}).VRM;
+    let boneList = [];
+    if (vrm1 && vrm1.humanoid && vrm1.humanoid.humanBones) {
+      boneList = Object.keys(vrm1.humanoid.humanBones).map(k => ({ bone: k, node: vrm1.humanoid.humanBones[k].node }));
+    } else if (vrm0 && vrm0.humanoid && vrm0.humanoid.humanBones) {
+      boneList = vrm0.humanoid.humanBones.map(h => ({ bone: h.bone, node: h.node }));
+    }
+    boneList.forEach(({ bone, node }) => {
+      const obj = byNode.get(node);
+      if (obj) { AV.bones[bone] = obj; AV.baseQuat[bone] = obj.quaternion.clone(); }
+    });
+
+    // 2) 表情：VRM0 blendShapeGroups / VRM1 expressions
+    // VRM 0.x 的 bind weight 是百分数（本模型全是 100），VRM 1.x 是 0~1。
+    // 之前直接拿 weight 当倍数用 → influence 被放大 100 倍 → 整张脸拧成一团。
+    const normW = (w) => {
+      const v = (w === undefined || w === null) ? 1 : w;
+      return v > 1.5 ? v / 100 : v;
+    };
+    if (vrm0 && vrm0.blendShapeMaster && vrm0.blendShapeMaster.blendShapeGroups) {
+      vrm0.blendShapeMaster.blendShapeGroups.forEach(g => {
+        const name = (g.presetName && g.presetName !== 'unknown') ? g.presetName : (g.name || '');
+        if (!name) return;
+        const binds = [];
+        (g.binds || []).forEach(b => {
+          const mesh = byMesh.get(b.mesh);
+          if (mesh && mesh.morphTargetInfluences) binds.push({ mesh, index: b.index, weight: normW(b.weight) });
+        });
+        if (binds.length) AV.preset[String(name)] = binds;
+      });
+    }
+    if (vrm1 && vrm1.expressions) {
+      const addExpressions = (groups, kind) => {
+        Object.keys(groups || {}).forEach(key => {
+          const g = groups[key];
+          const binds = [];
+          (g.morphTargetBinds || []).forEach(b => {
+            const mesh = byMesh.get(b.node);
+            // VRM1 的 morphTargetBinds 指向的是图元/节点混合索引，这里按节点找 mesh
+            const target = mesh || AV.morphMeshes[b.node];
+            if (target && target.morphTargetInfluences) binds.push({ mesh: target, index: b.index, weight: normW(b.weight) });
+          });
+          if (binds.length) AV.preset[key] = binds;
+        });
+      };
+      addExpressions(vrm1.expressions.preset, 'preset');
+      addExpressions(vrm1.expressions.custom, 'custom');
+    }
+
+    // 3) 兜底：没有 VRM 扩展的普通 glb，按 morph 名字直接对
+    const nameMap = [];
+    gltf.scene.traverse(o => {
+      if ((o.isMesh || o.isSkinnedMesh) && o.morphTargetDictionary) nameMap.push(o);
+    });
+    AV.morphMeshes = nameMap;
+    if (!Object.keys(AV.preset).length) {
+      nameMap.forEach(mesh => {
+        Object.keys(mesh.morphTargetDictionary).forEach(k => {
+          AV.preset['name:' + k] = [{ mesh, index: mesh.morphTargetDictionary[k], weight: 1 }];
+        });
+      });
+    }
+    return { bones: Object.keys(AV.bones).length, presets: Object.keys(AV.preset).length };
+  }
+
+  function presetAvailable(cands) {
+    for (const c of cands) if (AV.preset[c]) return c;
+    for (const c of cands) {
+      const key = Object.keys(AV.preset).find(k => k.toLowerCase().indexOf(c.toLowerCase()) >= 0);
+      if (key) return key;
+    }
+    return null;
+  }
+
+  // 语义 -> 可用 preset 名（VRM1 / VRM0 / 普通 glb 三种命名都兜一下）
+  const SLOT = {
+    blink: () => presetAvailable(['blink', 'eyeBlink', 'Eye_Close']),
+    mouth: () => presetAvailable(['aa', 'a', 'Aa', 'mouthOpen']),
+    joy: () => presetAvailable(['happy', 'joy', 'Joy', 'Fun']),
+    sad: () => presetAvailable(['sad', 'sorrow', 'Sorrow']),
+    angry: () => presetAvailable(['angry', 'Angry']),
+    surprised: () => presetAvailable(['surprised', 'Surprised']),
+  };
+
+  const TARGET = { pitch: 0, yaw: 0, roll: 0, blink: 0, mouth: 0, joy: 0, sad: 0 };
+  const CUR = { pitch: 0, yaw: 0, roll: 0, blink: 0, mouth: 0, joy: 0, sad: 0 };
+  // 服务端已做一层低通（/api/frame 的 smooth），前端这层只补缝，默认 0.8 近似直通
+  const CS = { gain: 1, expr: 1, smooth: 0.8 };
+
+  function applyExpressions() {
+    const map = [
+      [SLOT.blink(), CUR.blink],
+      [SLOT.mouth(), CUR.mouth],
+      [SLOT.joy(), CUR.joy],
+      [SLOT.sad(), CUR.sad],
+    ];
+    map.forEach(([name, v]) => {
+      if (!name) return;
+      // blink 在中间值会把眼睑/眼球拉出奇怪的白块（这个模型的 blink morph 不适合线性半闭），
+      // 直接做 0/1 吸附：实时眨眼本来就快，宁可“啪”一下闭，也不要在 0.3~0.7 之间露馅
+      if (name === SLOT.blink()) v = v > 0.5 ? 1 : 0;
+      AV.preset[name].forEach(b => {
+        b.mesh.morphTargetInfluences[b.index] = Math.max(0, Math.min(1.5, v * b.weight));
+      });
+    });
+  }
+
+  const DEG = Math.PI / 180;
+  const SIGN = { pitch: Number(Q.get('sp') ?? 1), yaw: Number(Q.get('sy') ?? 1), roll: Number(Q.get('sr') ?? 1) };
+  // 头部：GNM rotations[1] = [pitch, yaw, roll]（弧度），rotations[0] 当颈部
+  function applyHeadPose() {
+    const p = CUR.pitch * SIGN.pitch, y = CUR.yaw * SIGN.yaw, r = CUR.roll * SIGN.roll;
+    const e = new THREE.Euler(p * CS.gain * DEG, y * CS.gain * DEG, r * CS.gain * DEG, 'YXZ');
+    const q = new THREE.Quaternion().setFromEuler(e);
+    const head = AV.bones.head;
+    if (head) head.quaternion.copy(AV.baseQuat.head).multiply(q);
+    const neck = AV.bones.neck;
+    if (neck) {
+      const qn = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(p * 0.3 * CS.gain * DEG, y * 0.3 * CS.gain * DEG, r * 0.25 * CS.gain * DEG, 'YXZ'));
+      neck.quaternion.copy(AV.baseQuat.neck).multiply(qn);
+    }
+  }
+
+  // ---------- 68 点关键点 -> 表情代理量 ----------
+  function dist(a, b) { const dx = a[0] - b[0], dy = a[1] - b[1]; return Math.hypot(dx, dy); }
+  function eyeOpen(l) {
+    // 右眼 36-41 / 左眼 42-47（iBUG）
+    const r = (dist(l[37], l[41]) + dist(l[38], l[40])) / (2 * (dist(l[36], l[39]) || 1e-6));
+    const lf = (dist(l[43], l[47]) + dist(l[44], l[46])) / (2 * (dist(l[42], l[45]) || 1e-6));
+    return (r + lf) / 2;
+  }
+  function mouthOpen(l) {
+    return dist(l[62], l[66]) / (dist(l[48], l[54]) || 1e-6);
+  }
+  function smileRatio(l) {
+    // 嘴角相对鼻下的抬高量：越笑越大
+    const mid = [(l[48][0] + l[54][0]) / 2, (l[48][1] + l[54][1]) / 2];
+    const nose = l[33];
+    return (mid[1] - nose[1]) / (dist(l[48], l[54]) || 1e-6);
+  }
+
+  const CAL = { eye: 0.30, mouth: 0.10, smile: 0.5, n: 0, eyeSum: 0, mouthSum: 0, smileSum: 0 };
+  function calibrateReset() { CAL.n = 0; CAL.eyeSum = CAL.mouthSum = CAL.smileSum = 0; }
+  function calibrateFeed(l) {
+    if (CAL.n >= 30) return;
+    CAL.eyeSum += eyeOpen(l); CAL.mouthSum += mouthOpen(l); CAL.smileSum += smileRatio(l);
+    CAL.n++;
+    if (CAL.n === 30) {
+      CAL.eye = CAL.eyeSum / 30; CAL.mouth = CAL.mouthSum / 30; CAL.smile = CAL.smileSum / 30;
+    }
+  }
+
+  function driveFromLandmarks(l, rotations) {
+    calibrateFeed(l);
+    const eo = eyeOpen(l), mo = mouthOpen(l), sm = smileRatio(l);
+    // 死区 + 归一化：不做死区的话睁眼度的小抖动会一路放大成抽搐
+    const dz = (v, lo, span) => Math.max(0, Math.min(1, (v - lo) / span));
+    TARGET.blink = dz(1 - eo / (CAL.eye || 1), 0.10, 0.30) * CS.expr;
+    TARGET.mouth = dz(mo - CAL.mouth, 0.015, 0.10) * CS.expr * 0.85;
+    const smDelta = (sm - CAL.smile) / 0.25;
+    const extraOn = document.getElementById('exprExtra').checked;
+    TARGET.joy = extraOn ? dz(smDelta, 0.15, 0.35) * CS.expr * 0.8 : 0;
+    TARGET.sad = extraOn ? dz(-smDelta, 0.15, 0.35) * CS.expr * 0.8 : 0;
+    // 头部：rotations[1] = [pitch, yaw, roll]
+    const h = (rotations && rotations[1]) || [0, 0, 0];
+    TARGET.pitch = h[0] / DEG; TARGET.yaw = h[1] / DEG; TARGET.roll = h[2] / DEG;
+  }
+
+  function update(dt) {
+    // 按时间做指数平滑（不是每渲染帧固定比例）：推理只有 3fps 左右，固定比例会变成
+    // “一下跳到位、然后僵住”，看着就是 1 秒跳一帧；按 dt 平滑才能在两次推理之间连续滑动。
+    const tau = 0.06 + (1 - CS.smooth) * 0.6;      // 平滑 0.8 → τ≈0.18s；0.35 → τ≈0.45s
+    const a = 1 - Math.exp(-Math.max(dt, 1 / 240) / tau);
+    ['pitch', 'yaw', 'roll', 'blink', 'mouth', 'joy', 'sad'].forEach(k => {
+      CUR[k] += (TARGET[k] - CUR[k]) * a;
+    });
+    applyHeadPose();
+    applyExpressions();
+  }
+
+  // ---------- 载入模型 ----------
+  let skeletonHelper = null;
+  function loadAvatar(file) {
+    clearErr();
+    statusEl.textContent = '加载角色 ' + file + ' …';
+    AVAILABLE = false;
+    loader.load('/avatars/' + encodeURIComponent(file), gltf => {
+      if (AV.root) { scene.remove(AV.root); }
+      AV.preset = {}; AV.bones = {}; AV.baseQuat = {};
+      AV.root = gltf.scene;
+      scene.add(AV.root);
+      AV.root.traverse(o => {
+        if (o.material) {
+          (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => {
+            if (!m) return;
+            m.side = THREE.DoubleSide;
+            if (m.map) m.map.encoding = THREE.sRGBEncoding;
+          });
+        }
+      });
+      const info = buildRetargetMaps(gltf);
+      relaxArms();
+      const box = new THREE.Box3().setFromObject(AV.root);
+      if (!box.isEmpty()) {
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        orbit.target.copy(center);
+        const fov = camera.fov * Math.PI / 180;
+        orbit.dist = (Math.max(size.y, 0.6) / 2) / Math.tan(fov / 2) * 1.35;
+        applyCam();
+      }
+      const ver = gltf.parser.json.extensionsUsed || [];
+      statusEl.innerHTML = `<b>${file}</b>\n骨骼映射 ${info.bones} 个 · 表情 preset ${info.presets} 个\n`
+        + `扩展 ${ver.join(', ') || '无'}\n${browseStatus}`;
+      hud.textContent = `${file} · 骨骼 ${info.bones} · preset ${info.presets}`;
+      AVAILABLE = true;
+      if (document.getElementById('showBones').checked) attachSkeleton();
+    }, undefined, e => {
+      showErr('角色加载失败：' + (e && (e.message || e)));
+      statusEl.textContent = '角色加载失败';
+    });
+  }
+
+  let AVAILABLE = false;
+  let browseStatus = '等待输入';
+
+  // 把 T-pose 放成自然垂手（GNM 没有手臂姿态，角色不该一直僵在 T-pose）
+  function relaxArms() {
+    const d = Number(Q.get('arms') ?? 72) * Math.PI / 180;
+    if (!d) return;
+    [['leftUpperArm', 1], ['rightUpperArm', -1]].forEach(([key, sign]) => {
+      const bone = AV.bones[key];
+      if (!bone) return;
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, sign * d, 'XYZ'));
+      bone.quaternion.copy(AV.baseQuat[key]).multiply(q);
+    });
+    ['leftLowerArm', 'rightLowerArm'].forEach(key => {
+      const bone = AV.bones[key];
+      if (!bone) return;
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, (key === 'leftLowerArm' ? 1 : -1) * 0.25, 'XYZ'));
+      bone.quaternion.copy(AV.baseQuat[key]).multiply(q);
+    });
+  }
+
+  function attachSkeleton() {
+    if (skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
+    if (AV.root) { skeletonHelper = new THREE.SkeletonHelper(AV.root); scene.add(skeletonHelper); }
+  }
+
+  // ---------- 摄像头 ----------
+  let stream = null, trackBox = null, frameNo = 0, running = false;
+  const grab = document.createElement('canvas');
+  const gctx = grab.getContext('2d');
+
+  async function startCamera() {
+    clearErr();
+    if (!window.isSecureContext) {
+      showErr('当前不是安全上下文（https 或 localhost）。摄像头只在 https/localhost 下可用，请改用 https 地址打开。');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }, audio: false });
+    } catch (e) {
+      showErr('无法打开摄像头：' + (e.name || '') + ' — ' + (e.message || e)
+        + '\n可以先用「用内置样例图跑一次」验证整条链路。');
+      return;
+    }
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    video.style.display = 'block';
+    document.getElementById('camBtn').textContent = '停止摄像头';
+    running = true;
+    browseStatus = '摄像头实时';
+    calibrateReset();
+    loop();
+  }
+
+  function stopCamera() {
+    running = false;
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    video.style.display = 'none';
+    document.getElementById('camBtn').textContent = '开启摄像头';
+    browseStatus = '已停止';
+  }
+
+  function grabBlob() {
+    const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    // 固定尺寸整帧等比缩放：裁剪会改变模型看到的「相机」，参数会逐帧乱跳（已实测）
+    const s = Math.min(1, 384 / Math.max(vw, vh));
+    grab.width = Math.round(vw * s); grab.height = Math.round(vh * s);
+    gctx.drawImage(video, 0, 0, grab.width, grab.height);
+    return new Promise(res => grab.toBlob(b => res(b), 'image/jpeg', 0.85));
+  }
+
+  async function sendFrame(blob, detect) {
+    const url = '/api/frame?' + (detect ? '' : 'detect=0&') + 'l68=1&verts=0';
+    const t0 = performance.now();
+    const r = await fetch(url, { method: 'POST', body: blob });
+    const buf = await r.arrayBuffer();
+    const rtt = performance.now() - t0;
+    const dv = new DataView(buf);
+    const n = dv.getUint32(0, true);
+    const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+    return { meta, rtt, detect };
+  }
+
+  let lastRtt = 0, lastLat = 0;
+  async function loop() {
+    if (!running) return;
+    try {
+      const detect = !trackBox || (frameNo++ % 6 === 0);
+      const blob = await grabBlob(true);
+      if (!blob) { requestAnimationFrame(loop); return; }
+      const { meta, rtt } = await sendFrame(blob, detect);
+      lastRtt = rtt;
+      if (!meta.ok) {
+        trackBox = null;
+        statusEl.textContent = '本帧未检测到人脸（' + (meta.reason || 'no_face') + '）';
+      } else {
+        lastLat = meta.latency_ms || 0;
+        if (meta.box) trackBox = meta.box;
+        if (meta.l68) driveFromLandmarks(decodeL68(meta.l68), meta.rotations);
+        statusEl.innerHTML = `<b>${browseStatus}</b>\n推理 ${lastLat} ms · 往返 ${Math.round(rtt)} ms\n`
+          + `yaw ${TARGET.yaw.toFixed(0)}° pitch ${TARGET.pitch.toFixed(0)}° roll ${TARGET.roll.toFixed(0)}°\n`
+          + `睁眼 ${eyeOpen(decodeL68(meta.l68)).toFixed(3)}（中性 ${CAL.eye.toFixed(3)}）· 张嘴 ${mouthOpen(decodeL68(meta.l68)).toFixed(3)}`;
+      }
+    } catch (e) {
+      statusEl.textContent = '请求失败：' + e.message;
+    }
+    requestAnimationFrame(loop);
+  }
+
+  function decodeL68(flat) {
+    const out = [];
+    for (let i = 0; i < flat.length; i += 3) out.push([flat[i], flat[i + 1], flat[i + 2] || 0]);
+    return out;
+  }
+
+  async function runSample() {
+    clearErr();
+    try {
+      statusEl.textContent = '用内置样例图跑一次 …';
+      const r = await fetch('/api/sample.jpg?i=1', { cache: 'no-store' });
+      const blob = await r.blob();
+      // 样例图当视频帧用：直接给 grab 画一次，保持同一套取帧口径
+      const { meta } = await sendFrame(blob, true);
+      if (!meta.ok) { statusEl.textContent = '样例图没检到人脸：' + JSON.stringify(meta); return; }
+      if (meta.box) trackBox = meta.box;
+      if (meta.l68) {
+        calibrateReset();
+        for (let i = 0; i < 30; i++) driveFromLandmarks(decodeL68(meta.l68), meta.rotations);
+      }
+      browseStatus = '样例图';
+      statusEl.innerHTML = `<b>样例图</b>（image_01）\n推理 ${meta.latency_ms} ms\n`
+        + `yaw ${TARGET.yaw.toFixed(1)}° pitch ${TARGET.pitch.toFixed(1)}° roll ${TARGET.roll.toFixed(1)}°\n`
+        + `睁眼 ${eyeOpen(decodeL68(meta.l68)).toFixed(3)} 张嘴 ${mouthOpen(decodeL68(meta.l68)).toFixed(3)}`;
+    } catch (e) {
+      showErr('样例图失败：' + e.message);
+    }
+  }
+
+  // ---------- 静态摆姿（无人值守验收用）----------
+  function applyStaticPose() {
+    if (!Q.get('still')) return;
+    CS.smooth = 1;
+    TARGET.pitch = Number(Q.get('pitch') || 0);
+    TARGET.yaw = Number(Q.get('yaw') || 0);
+    TARGET.roll = Number(Q.get('roll') || 0);
+    TARGET.blink = Number(Q.get('blink') || 0);
+    TARGET.mouth = Number(Q.get('mouth') || 0);
+    TARGET.joy = Number(Q.get('joy') || 0);
+    TARGET.sad = Number(Q.get('sad') || 0);
+  }
+
+  // ---------- 诊断 ----------
+  window.__vrm = {
+    diag() {
+      const b = {};
+      Object.keys(AV.bones).slice(0, 12).forEach(k => { b[k] = AV.bones[k].name; });
+      const infl = [];
+      Object.keys(AV.preset).slice(0, 8).forEach(k => {
+        const binds = AV.preset[k];
+        infl.push({ preset: k, value: binds.length ? +binds[0].mesh.morphTargetInfluences[binds[0].index].toFixed(3) : null, binds: binds.length });
+      });
+      const head = AV.bones.head;
+      return {
+        hasAvatar: !!AV.root,
+        boneCount: Object.keys(AV.bones).length,
+        bones: b,
+        presetCount: Object.keys(AV.preset).length,
+        presetSample: infl,
+        slots: { blink: SLOT.blink(), mouth: SLOT.mouth(), joy: SLOT.joy(), sad: SLOT.sad() },
+        cur: Object.fromEntries(Object.keys(CUR).map(k => [k, +CUR[k].toFixed(3)])),
+        headEuler: head ? head.rotation.toArray().slice(0, 3).map(v => +(v * 180 / Math.PI).toFixed(1)) : null,
+      };
+    },
+    isReady() { return AVAILABLE; },
+  };
+
+  // ---------- 初始化 ----------
+  loadAvatar(Q.get('m') || 'three-vrm-girl.vrm');
+  if (Q.get('still')) document.getElementById('spin').checked = false;
+  applyStaticPose();
+
+  document.getElementById('camBtn').addEventListener('click', () => { running ? stopCamera() : startCamera(); });
+  document.getElementById('sampleBtn').addEventListener('click', runSample);
+  document.getElementById('calBtn').addEventListener('click', () => { calibrateReset(); statusEl.textContent = '已重置中性校准，保持自然表情 1 秒'; });
+  document.getElementById('diagBtn').addEventListener('click', () => {
+    statusEl.textContent = 'DIAG ' + JSON.stringify(window.__vrm.diag());
+  });
+  document.getElementById('showBones').addEventListener('change', e => {
+    if (e.target.checked) attachSkeleton();
+    else if (skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
+  });
+  ['gain', 'expr', 'smooth'].forEach(id => {
+    document.getElementById(id).addEventListener('input', e => {
+      const v = parseFloat(e.target.value);
+      if (id === 'gain') { CS.gain = v; document.getElementById('vGain').textContent = v.toFixed(1) + '×'; }
+      if (id === 'expr') { CS.expr = v; document.getElementById('vExpr').textContent = v.toFixed(1) + '×'; }
+      if (id === 'smooth') { CS.smooth = v; document.getElementById('vSmooth').textContent = v.toFixed(2); }
+    });
+  });
+  // 初始把滑杆数值同步进标签（HTML 里写的是默认文案，滑杆默认值改过以后会不一致）
+  document.getElementById('vGain').textContent = CS.gain.toFixed(1) + '×';
+  document.getElementById('vExpr').textContent = CS.expr.toFixed(1) + '×';
+  document.getElementById('vSmooth').textContent = CS.smooth.toFixed(2);
+  document.getElementById('modelSel').addEventListener('change', e => loadAvatar(e.target.value));
+
+  fetch('/avatars/manifest.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
+    const sel = document.getElementById('modelSel');
+    (m.models || []).filter(x => /\.(vrm|glb)$/i.test(x.file)).forEach(x => {
+      const o = document.createElement('option');
+      o.value = x.file; o.textContent = x.name;
+      sel.appendChild(o);
+    });
+    sel.value = Q.get('m') || 'three-vrm-girl.vrm';
+  }).catch(() => {});
+
+  const clock = new THREE.Clock();
+  function tick() {
+    requestAnimationFrame(tick);
+    const dt = Math.min(clock.getDelta(), 0.1);
+    update(dt);
+    if (AV.root && document.getElementById('spin').checked) AV.root.rotation.y += dt * 0.4;
+    const w = stage.clientWidth, h = stage.clientHeight;
+    if (w > 0 && h > 0 && (renderer.domElement.width !== Math.floor(w * renderer.getPixelRatio()) ||
+      renderer.domElement.height !== Math.floor(h * renderer.getPixelRatio()))) {
+      camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h);
+    }
+    renderer.render(scene, camera);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>GNM 摄像头实时控制 Demo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #14161a; color: #e8eaed; overflow: hidden; }
+  #app { display: grid; grid-template-columns: 380px 1fr; height: 100vh; }
+  #left { padding: 14px; border-right: 1px solid #2a2e35; overflow-y: auto; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .hint { color: #98a2b3; font-size: 12px; margin-bottom: 12px; }
+  video { width: 100%; border-radius: 10px; background: #000; transform: scaleX(-1); }
+  .row { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+  button { flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #3a4048;
+           background: #21262e; color: #e8eaed; cursor: pointer; font-size: 13px; }
+  button:hover { background: #2b323c; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; }
+  label { display: block; margin: 12px 0 2px; font-size: 12px; color: #98a2b3; }
+  label b { color: #e8eaed; font-weight: 600; }
+  input[type=range] { width: 100%; }
+  #status { font-size: 12px; color: #98a2b3; min-height: 36px; margin-top: 8px; }
+  #canvas-wrap { position: relative; }
+  #view { width: 100%; height: 100%; display: block; }
+  #badge { position: absolute; left: 16px; top: 14px; font-size: 12px; color: #98a2b3; }
+  #badge b { color: #8ab4f8; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 999px;
+          background: #21262e; border: 1px solid #3a4048; margin-right: 6px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="left">
+    <h1>GNM 摄像头实时控制</h1>
+    <div class="hint">摄像头 → GLR 关键点 + GMR 参数 → GNM Head 网格。本机 CPU 推理约 3 帧/秒（8 线程，约 300 ms/帧）；滑杆是在预测值上叠加的偏转。
+      <br><a href="/vrm" style="color:#2f81f7">→ 换成摄像头驱动 3D 角色（VRM，骨骼+表情重定向）</a></div>
+    <video id="cam" autoplay playsinline muted></video>
+    <div id="banner" style="display:none"></div>
+    <div class="row">
+      <button id="btnStart" class="primary">开启摄像头</button>
+      <button id="btnStop">停止</button>
+    </div>
+    <div class="row" id="camPickRow" style="display:none">
+      <select id="camPick" style="flex:1;padding:7px;border-radius:8px;background:#21262e;color:#e8eaed;border:1px solid #3a4048"></select>
+    </div>
+    <div class="row">
+      <button id="btnSample">用内置样例图</button>
+      <button id="btnWire">线框开/关</button>
+    </div>
+    <div class="row">
+      <button id="btnBench">自测帧率（30 帧）</button>
+      <button id="btnRelock">重锁身份（换人时点）</button>
+    </div>
+    <div class="row">
+      <button id="btnFile">没有摄像头？用本地视频/图片当输入</button>
+      <input id="fileSrc" type="file" accept="video/*,image/*" style="display:none">
+    </div>
+    <div id="status"></div>
+
+    <div class="row" style="margin:10px 0 6px">
+      <button id="btnModeHead" class="primary">头部（摄像头）</button>
+      <button id="btnModeBody">全身（关节滑杆）</button>
+    </div>
+    <div id="bodyNote" class="hint" style="display:none;margin-bottom:8px">
+      Google 只发布了头部的 GLR/GMR 回归模型，<b>没有身体位姿模型</b>，所以全身只能用关节滑杆驱动（GNM v4 BODY：37,105 顶点 / 64 关节）。
+    </div>
+
+    <div id="headCtl">
+    <label>头部 yaw 偏移 <b id="vHeadYaw">0°</b></label>
+    <input type="range" id="headYaw" min="-45" max="45" step="1" value="0">
+    <label>头部 pitch 偏移 <b id="vHeadPitch">0°</b></label>
+    <input type="range" id="headPitch" min="-30" max="30" step="1" value="0">
+    <label>头部 roll 偏移 <b id="vHeadRoll">0°</b></label>
+    <input type="range" id="headRoll" min="-30" max="30" step="1" value="0">
+    <label>颈部 yaw 偏移 <b id="vNeckYaw">0°</b></label>
+    <input type="range" id="neckYaw" min="-30" max="30" step="1" value="0">
+    <label>表情强度 <b id="vExpr">1.0×</b></label>
+    <input type="range" id="exprScale" min="0" max="2" step="0.05" value="0.5">
+    </div>
+    <div id="bodyCtl" style="display:none"></div>
+
+    <div class="hint" style="margin-top:14px">
+      <span class="pill">GLR edge_xxs</span><span class="pill">GMR vit_large</span><span class="pill">CPU 8 线程</span>
+    </div>
+  </div>
+  <div id="canvas-wrap">
+    <canvas id="view"></canvas>
+    <div id="badge">拖动旋转 · 滚轮缩放 · 当前 <b id="pose">–</b></div>
+  </div>
+</div>
+
+<script>
+// 早于 three.js 执行：file:// 直接双击打开时给出明确指引（此时 API 与 vendor 脚本都加载不到）
+(function () {
+  window.addEventListener('error', function (e) {
+    document.title = 'ERR: ' + (e.message || e.error) + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno;
+  });
+  if (location.protocol === 'file:') {
+    var b0 = document.getElementById('banner');
+    b0.style.cssText = 'display:block;margin:0 0 10px;padding:10px;border-radius:8px;' +
+      'background:#3a1d1d;border:1px solid #7a2b2b;color:#ffd7d7;font-size:12px;line-height:1.7';
+    b0.innerHTML = '<b>你现在是双击本地文件打开的（file:// …）。</b><br>' +
+      '这种打开方式浏览器禁止访问摄像头、也连不上推理服务。<br>' +
+      '请改用：<b style="color:#8ab4f8">http://127.0.0.1:8771/</b><br>' +
+      '（先双击仓库根目录的 <b>启动-WebDemo.bat</b>，它会自动打开正确的地址）';
+    document.getElementById('canvas-wrap').style.display = 'none';
+    document.getElementById('app').style.gridTemplateColumns = '1fr';
+    return;
+  }
+  // 局域网 + 明文 http：不是安全上下文，摄像头会被浏览器拒绝 → 引导到 https
+  if (!window.isSecureContext) {
+    var b = document.getElementById('banner');
+    var httpsUrl = 'https://' + location.hostname + ':8771/';
+    b.style.cssText = 'display:block;margin:0 0 10px;padding:10px;border-radius:8px;' +
+      'background:#3a2f13;border:1px solid #7a5c1c;color:#ffe6a6;font-size:12px;line-height:1.7';
+    b.innerHTML = '<b>当前是明文 http，浏览器不会允许调用摄像头。</b><br>' +
+      '想看摄像头请换成：<a href="' + httpsUrl + '" style="color:#8ab4f8">' + httpsUrl + '</a>' +
+      '（首次点“高级 → 继续前往”即可）。<br>现在这个地址仍可用内置样例图 / 本地视频图片测试整条链路。';
+  }
+})();
+</script>
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/OrbitControls.js"></script>
+<script>
+const canvas = document.getElementById('view');
+const wrap = document.getElementById('canvas-wrap');
+const video = document.getElementById('cam');
+const statusEl = document.getElementById('status');
+const poseEl = document.getElementById('pose');
+const DEG = Math.PI / 180;
+
+// ---------- three.js ----------
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14161a);
+const camera = new THREE.PerspectiveCamera(32, 1, 0.001, 100);
+const controls = new THREE.OrbitControls(camera, canvas);
+controls.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x333844, 0.75));
+const key = new THREE.DirectionalLight(0xffffff, 1.35); key.position.set(-1, 1.4, 1.6); scene.add(key);
+const fill = new THREE.DirectionalLight(0xa8c0ff, 0.5); fill.position.set(1.4, -0.2, 1.2); scene.add(fill);
+
+const material = new THREE.MeshStandardMaterial({
+  color: 0x9fb0c6, roughness: 0.6, metalness: 0.02, side: THREE.DoubleSide,
+});
+const wireMat = new THREE.MeshBasicMaterial({ color: 0x5b8def, wireframe: true });
+let geom = null, mesh = null, wireMesh = null, firstFrame = true;
+
+function resize() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+
+let MODE = 'head';
+let TRI_IDX = null;        // 三角面索引，等第一帧顶点到位后再一起挂上去
+let WIRE_WANT = false;     // 用户是否想显示线框（首帧前按钮状态先记着）
+
+async function loadTopology(variant) {
+  if (mesh) { scene.remove(mesh); scene.remove(wireMesh); }
+  const j = await (await fetch('/api/topology' + (variant === 'body' ? '?variant=body' : ''))).json();
+  TRI_IDX = new Uint32Array(j.triangles);
+  geom = new THREE.BufferGeometry();
+  // 只给一个空 position：绝不能先挂 index，否则索引指到不存在的顶点 → 屏幕上是一团乱拉的“怪物”
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
+  mesh = new THREE.Mesh(geom, material);
+  wireMesh = new THREE.Mesh(geom, wireMat);
+  mesh.visible = false;
+  wireMesh.visible = false;
+  VTGT = null; VCUR = null;
+  // GNM 头部模板原生是「下巴朝 +Y、脸朝 -Z」，顶点逐帧做 (x,-y,-z) 校正为正立朝 +Z
+  scene.add(mesh); scene.add(wireMesh);
+  firstFrame = true;
+}
+
+let VTGT = null;     // 目标顶点（每次推理结果）
+let VCUR = null;     // 屏幕上的当前顶点：每帧向目标靠一点 → 3~5fps 的输入也能连续滑动
+let VLAST_T = 0;
+
+function applyVertices(vertices) {
+  // 坐标约定：GNM 预测出来的顶点是「绕 X 轴反了 180°」的（头顶朝 -y、脸朝 -z），
+  // 实测同一帧 68 点：眼睛 y 比嘴 y 还低。初版就是把 (x,-y,-z) 翻回来即可正立正面 ——
+  // 这个翻转是**显示变换**，不是改模型。若服务端已经做过 head_canonical（?canon=1 / ?v2=1，
+  // meta 里带 flip180），前端就不再翻，避免翻两次。
+  const needFlip = MODE !== 'body' && !SERVER_CANON;
+  const pos = geom.getAttribute('position');
+  if (pos.array.length !== vertices.length) {
+    const arr = new Float32Array(vertices.length);
+    geom.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    if (TRI_IDX && TRI_IDX.length && vertices.length / 3 > TRI_IDX.reduce((a, b) => a > b ? a : b, 0)) {
+      geom.setIndex(new THREE.BufferAttribute(TRI_IDX, 1));
+    }
+    mesh.visible = true;
+    wireMesh.visible = WIRE_WANT;
+    VTGT = new Float32Array(vertices.length);
+    VCUR = arr;
+  } else {
+    if (!VTGT || VTGT.length !== vertices.length) VTGT = new Float32Array(vertices.length);
+    if (!VCUR) VCUR = pos.array;
+  }
+  if (needFlip) {
+    for (let i = 0; i < vertices.length; i += 3) {
+      VTGT[i] = vertices[i]; VTGT[i + 1] = -vertices[i + 1]; VTGT[i + 2] = -vertices[i + 2];
+    }
+  } else {
+    VTGT.set(vertices);
+  }
+  if (!INTERP_ON) {                       // 初版：直接落到屏幕上，不做插值
+    VCUR.set(VTGT);
+    pos.needsUpdate = true;
+    geom.computeVertexNormals();
+  }
+  geom.computeBoundingSphere();
+  if (firstFrame) {
+    const c = geom.boundingSphere.center, r = geom.boundingSphere.radius;
+    controls.target.copy(c);
+    const dir = new THREE.Vector3(0.28, 0.02, 1.0).normalize().multiplyScalar(5.4 * r);
+    camera.position.copy(c).add(dir);
+    camera.near = Math.max(0.0005, r / 200); camera.far = r * 40;
+    camera.updateProjectionMatrix(); controls.update();
+    firstFrame = false;
+  }
+  if (/probe=1/.test(location.search) && geom.boundingSphere) {
+    const r = geom.boundingSphere.radius, c = geom.boundingSphere.center;
+    const d = camera.position.distanceTo(c);
+    document.getElementById('status').textContent =
+      `PROBE n=${pos.count} idx=${geom.index ? geom.index.count / 3 : 0} r=${r.toFixed(4)} ` +
+      `camDist=${d.toFixed(3)} fov=${camera.fov} center=${c.toArray().map(v => v.toFixed(3)).join(',')}`;
+  }
+  renderer.render(scene, camera);   // 立即出一帧：后台标签被节流时也能更新画面
+}
+
+// 顶点插值循环：把 ~5fps 的推理结果按时间平滑过去，避免「一秒一跳」
+function vtxLoop() {
+  requestAnimationFrame(vtxLoop);
+  if (!VTGT || !VCUR || !mesh || !mesh.visible) return;
+  const now = performance.now();
+  const dt = VLAST_T ? Math.min(0.1, (now - VLAST_T) / 1000) : 1 / 60;
+  VLAST_T = now;
+  const tau = 0.09;                                   // 追上目标约 0.09s，延迟感很轻
+  const a = 1 - Math.exp(-dt / tau);
+  let moving = false;
+  for (let i = 0; i < VCUR.length; i++) {
+    const d = VTGT[i] - VCUR[i];
+    if (Math.abs(d) > 1e-6) { VCUR[i] += d * a; moving = true; }
+  }
+  if (moving) {
+    geom.getAttribute('position').needsUpdate = true;
+    if ((VN++ & 1) === 0) geom.computeVertexNormals();   // 法线隔帧算，省一半 CPU
+    renderer.render(scene, camera);
+  }
+}
+let VN = 0;
+vtxLoop();
+
+function decodePacket(buf) {  const dv = new DataView(buf);
+  const hlen = dv.getUint32(0, true);
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
+  return { meta, vertices: new Float32Array(buf, 4 + hlen, meta.n_vertices * 3) };
+}
+
+// ---------- 参数：base（摄像头/样例预测）+ 滑杆偏移 ----------
+const base = { identity: [], expression: [], rotations: [], translation: [0, 0, 0] };
+
+function takeBase(meta) {
+  if (meta.rotations) base.rotations = meta.rotations.map(r => r.slice());
+  if (meta.expression) base.expression = meta.expression.slice();
+  if (meta.identity) base.identity = meta.identity.slice();
+  if (meta.translation) base.translation = meta.translation.slice();
+  if (meta.rotations && meta.rotations[1]) {
+    const h = meta.rotations[1];
+    poseEl.textContent = `yaw ${(h[1] / DEG).toFixed(0)}° / pitch ${(h[0] / DEG).toFixed(0)}° / roll ${(h[2] / DEG).toFixed(0)}°`;
+  }
+}
+
+const sl = id => parseFloat(document.getElementById(id).value);
+
+function localParams() {
+  const rot = base.rotations.map(r => r.slice());
+  if (rot[1]) { rot[1][0] += sl('headPitch') * DEG; rot[1][1] += sl('headYaw') * DEG; rot[1][2] += sl('headRoll') * DEG; }
+  if (rot[0]) { rot[0][1] += sl('neckYaw') * DEG; }
+  const s = sl('exprScale');
+  return {
+    identity: base.identity,
+    expression: base.expression.map(v => v * s),
+    rotations: rot,
+    translation: base.translation,
+  };
+}
+
+let busy = false;
+async function requestMesh() {
+  if (busy || !base.identity.length) return;
+  busy = true;
+  try {
+    const r = await fetch('/api/params', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(localParams()),
+    });
+    const { vertices } = decodePacket(await r.arrayBuffer());
+    applyVertices(vertices);
+  } catch (e) { statusEl.textContent = '请求失败: ' + e; }
+  busy = false;
+}
+
+['headYaw', 'headPitch', 'headRoll', 'neckYaw', 'exprScale'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => {
+    syncSliderLabels();
+    requestMesh();
+  });
+});
+
+function syncSliderLabels() {
+  document.getElementById('vHeadYaw').textContent = sl('headYaw') + '°';
+  document.getElementById('vHeadPitch').textContent = sl('headPitch') + '°';
+  document.getElementById('vHeadRoll').textContent = sl('headRoll') + '°';
+  document.getElementById('vNeckYaw').textContent = sl('neckYaw') + '°';
+  document.getElementById('vExpr').textContent = sl('exprScale').toFixed(2) + '×';
+}
+syncSliderLabels();
+
+// ---------- 摄像头推流 ----------
+let stream = null;
+const grabCanvas = document.createElement('canvas');
+// 没有物理摄像头时，可把本地视频/图片当作“摄像头源”喂进同一条推理链路
+let srcEl = video;
+const fileVid = document.createElement('video');
+fileVid.muted = true; fileVid.loop = true; fileVid.playsInline = true; fileVid.style.display = 'none';
+document.body.appendChild(fileVid);
+
+function sourceSize() {
+  if (srcEl === video || srcEl === fileVid) return [srcEl.videoWidth, srcEl.videoHeight];
+  return [srcEl.naturalWidth, srcEl.naturalHeight];
+}
+
+// 跟踪裁剪：拿到人脸框后只发脸部方块（**默认开** = 初版行为；?crop=0 改发整帧）。
+// 历史结论（?v2=1 的稳定版才需要）：整帧固定尺寸更稳，裁剪框每帧变化会让模型自己换朝向。
+const CROP_ON = !/crop=0/.test(location.search);
+// 初版：每帧都做一次人脸检测。?fast=1 才启用「跳过检测复用上次框」（需整帧固定尺寸）
+const SKIP_DETECT_FAST = /fast=1/.test(location.search);
+// 初版：顶点直接替换（不平滑）。?interp=1 才做 rAF 顶点插值
+const INTERP_ON = /interp=1/.test(location.search);
+let SERVER_CANON = false;      // 服务端已把网格转正（meta.flip180 存在）时，前端不再翻转
+let trackBox = null;
+const FRAME_LONG_SIDE = Number(new URLSearchParams(location.search).get('fw') || 384);
+
+function grabJpeg() {
+  const [vw, vh] = sourceSize();
+  if (!vw || !vh) return Promise.resolve(null);
+  let sx = 0, sy = 0, sw = vw, sh = vh;
+  if (CROP_ON && trackBox) {
+    const cx = trackBox.x + trackBox.w / 2, cy = trackBox.y + trackBox.h / 2;
+    const side = Math.min(Math.max(trackBox.w, trackBox.h) * 1.9, vw, vh);
+    sx = Math.max(0, Math.min(vw - side, cx - side / 2));
+    sy = Math.max(0, Math.min(vh - side, cy - side / 2));
+    sw = sh = side;
+  }
+  // 整帧：长边固定 384（等比，尺寸只取决于分辨率，不随人脸框变化）
+  const s = Math.min(1, FRAME_LONG_SIDE / Math.max(sw, sh));
+  grabCanvas.width = Math.round(sw * s);
+  grabCanvas.height = Math.round(sh * s);
+  grabCanvas.getContext('2d').drawImage(srcEl, sx, sy, sw, sh, 0, 0, grabCanvas.width, grabCanvas.height);
+  return new Promise(res => grabCanvas.toBlob(b => res({ blob: b, sx, sy, sw, sh, s }), 'image/jpeg', 0.85));
+}
+
+let loopOn = false, fpsN = 0, fpsT = 0, lastMs = 0;
+function startLoop() {
+  loopOn = true; fpsN = 0; fpsT = performance.now(); trackBox = null;
+  pushFrame();                    // 不等固定间隔：上一帧一返回就抓下一帧，管线跑满
+}
+
+function smoothRotations(next) {
+  // 初版：不平滑，逐帧直传（URL 里显式给 ?sm=0.85 才启用前端补缝）
+  const raw = new URLSearchParams(location.search).get('sm');
+  if (raw === null || !base.rotations.length) return next;
+  const a = Math.min(1, Math.max(0.2, parseFloat(raw)));
+  return next.map((r, i) => {
+    const o = base.rotations[i];
+    if (!o || o.length !== r.length) return r;
+    return r.map((v, j) => o[j] + (v - o[j]) * a);
+  });
+}
+
+// 运动外推：用最近两帧的角速度把姿态往前补一小段，抵消推理往返的滞后
+// 幅度刻意保守（阻尼 0.25、最多前瞻 0.12s），太大反而会过冲回弹，看着更卡
+let prevRot = null, prevT = 0;
+const EXTRAP = new URLSearchParams(location.search).get('ex') !== '0';
+function extrapolate(next, nowT) {
+  const raw = next.map(r => r.slice());
+  if (EXTRAP && prevRot && prevRot.length === raw.length) {
+    const dt = (nowT - prevT);
+    const ahead = Math.min(0.12, (performance.now() / 1000 - nowT) + 0.06);
+    if (dt > 0.05 && dt < 1.5) {
+      for (let i = 0; i < raw.length; i++) {
+        const p = prevRot[i];
+        if (!p || p.length !== raw[i].length) continue;
+        for (let j = 0; j < raw[i].length; j++) {
+          const vel = (raw[i][j] - p[j]) / dt;
+          raw[i][j] += Math.max(-0.6, Math.min(0.6, vel)) * ahead * 0.25;
+        }
+      }
+    }
+  }
+  prevRot = next.map(r => r.slice()); prevT = nowT;
+  return raw;
+}
+
+const fpsEl = document.getElementById('badge');
+let frameNo = 0;
+async function pushFrame() {
+  if (!loopOn || busy) return;
+  const shot = await grabJpeg();
+  if (!shot || !shot.blob) { if (loopOn) setTimeout(pushFrame, 120); return; }
+  busy = true;
+  const t0 = performance.now();
+  // 初版基线：每帧都检测；?fast=1 才每 3 帧跳过 2 次（省 ~80ms，要求提交尺寸恒定）
+  const skipDetect = SKIP_DETECT_FAST && !!trackBox && (frameNo++ % 3 !== 0);
+  const url = '/api/frame' + (skipDetect ? '?detect=0' : '');
+  try {
+    const r = await fetch(url, { method: 'POST', body: shot.blob });
+    const ct = r.headers.get('Content-Type') || '';
+    if (ct.includes('json')) {
+      const j = await r.json();
+      trackBox = null;            // 丢了脸就退回整帧
+      statusEl.textContent = (j.ok === false && j.reason === 'no_face')
+        ? '未检测到人脸，正对镜头再试' : JSON.stringify(j);
+      busy = false;
+      if (loopOn) setTimeout(pushFrame, 260);
+      return;
+    }
+    const { meta, vertices } = decodePacket(await r.arrayBuffer());
+    SERVER_CANON = ('flip180' in meta);
+    applyVertices(vertices);
+    // box 是本次提交图的坐标，换算回源图坐标（尺寸恒定，可安全复用于 detect=0）
+    if (meta.box && meta.box.length === 4) {
+      const b = meta.box;
+      trackBox = {
+        x: shot.sx + b[0] / shot.s, y: shot.sy + b[1] / shot.s,
+        w: (b[2] - b[0]) / shot.s, h: (b[3] - b[1]) / shot.s,
+      };
+    }
+    const nowT = performance.now() / 1000;
+    const ex = extrapolate(meta.rotations || [], nowT);
+    takeBase(meta);
+    base.rotations = smoothRotations(ex);
+    lastMs = Math.round(performance.now() - t0);
+    fpsN++;
+    const now = performance.now();
+    if (now - fpsT > 1000) {
+      const fps = (fpsN * 1000 / (now - fpsT)).toFixed(1);
+      fpsEl.textContent = `${fps} fps · ${lastMs} ms/帧`;
+      fpsN = 0; fpsT = now;
+    }
+    statusEl.textContent = `推理 ${meta.latency_ms} ms · 往返 ${lastMs} ms · ${CROP_ON && trackBox ? '跟踪裁剪' : '整帧'} · 表情范数 ${meta.expression_norm.toFixed(1)}`;
+  } catch (e) {
+    statusEl.textContent = '推理请求失败: ' + e;
+  }
+  busy = false;
+  if (loopOn) pushFrame();        // 立刻接下一帧（原先是等 700ms 定时器）
+}
+
+const VIRTUAL_RE = /virtual|obs|manycam|snap\s*camera|fake|dummy/i;
+
+async function listCameras() {
+  try {
+    const list = await navigator.mediaDevices.enumerateDevices();
+    return list.filter(d => d.kind === 'videoinput');
+  } catch (e) { return []; }
+}
+
+document.getElementById('btnStart').onclick = async () => {
+  statusEl.textContent = '正在打开摄像头…';
+  const cams = await listCameras();
+  // 真实摄像头优先，虚拟摄像头（OBS/虚拟/伪造）放最后，避免默认选中未运行的虚拟设备
+  const ordered = cams.slice().sort((a, b) => (VIRTUAL_RE.test(a.label) ? 1 : 0) - (VIRTUAL_RE.test(b.label) ? 1 : 0));
+  const picked = document.getElementById('camPick').value;
+  // 显式要 30fps + 640×480：不指定时部分摄像头会协商到 1080p/5fps，画面本身就卡
+  const base = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, min: 15 } };
+  const tries = [];
+  if (picked) tries.push(Object.assign({ deviceId: { exact: picked } }, base));
+  ordered.forEach(c => tries.push(Object.assign({ deviceId: { exact: c.deviceId } }, base)));
+  tries.push(base, { width: { ideal: 640 }, height: { ideal: 480 } }, true);
+
+  let lastErr = null;
+  for (const c of tries) {
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: c, audio: false }); break; }
+    catch (e) { lastErr = e; }
+  }
+  if (!stream) {
+    const info = await cameraDiagnosis(cams, lastErr);
+    statusEl.innerHTML = `无法打开摄像头：<b>${lastErr ? lastErr.name : '未知'}</b> — ${lastErr ? lastErr.message : ''}<br>${info}`;
+    return;
+  }
+  video.srcObject = stream;
+  srcEl = video;
+  try {
+    await video.play();
+    const t = stream.getVideoTracks()[0];
+    const st = t.getSettings();
+    statusEl.textContent = `摄像头已开：${t.label || '默认'} ${st.width || '?'}×${st.height || '?'} @${st.frameRate ? Math.round(st.frameRate) : '?'}fps，正在推理…`;
+    startLoop();
+    setTimeout(() => { if (!video.videoWidth) pushFrame(); }, 800);
+  } catch (e) {
+    statusEl.textContent = '摄像头已授权但无法播放: ' + e.message;
+  }
+};
+
+// 没有摄像头时：本地视频/图片当输入源
+document.getElementById('btnFile').onclick = () => document.getElementById('fileSrc').click();
+document.getElementById('fileSrc').onchange = (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  const url = URL.createObjectURL(f);
+  loopOn = false;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; video.srcObject = null; }
+  if (f.type.startsWith('image/')) {
+    const img = new Image();
+    img.onload = () => { srcEl = img; statusEl.textContent = `已载入图片「${f.name}」作为输入源，正在推理…`; pushFrame(); startLoop(); };
+    img.src = url;
+  } else {
+    fileVid.src = url;
+    fileVid.play().then(() => {
+      srcEl = fileVid;
+      statusEl.textContent = `已载入视频「${f.name}」作为输入源，正在推理…`;
+      startLoop();
+    }).catch(e => { statusEl.textContent = '视频无法播放: ' + e.message; });
+  }
+};
+
+async function cameraDiagnosis(cams, lastErr) {
+  const tips = [];
+  const real = cams.filter(c => !VIRTUAL_RE.test(c.label));
+  if (!cams.length) {
+    tips.push('浏览器<b>没有检测到任何摄像头设备</b> —— 这台机器很可能没接物理摄像头。');
+  } else if (!real.length) {
+    tips.push(`检测到 ${cams.length} 个摄像头，<b>但全是虚拟摄像头</b>（${cams.map(c => c.label || '未命名').join(' / ')}），源程序没在推流，所以取不到画面。`);
+  } else {
+    tips.push(`检测到 ${cams.length} 个设备：${cams.map(c => c.label || '未命名').join(' / ')}。`);
+  }
+  if (cams.length && !document.getElementById('camPickPickDone')) {
+    const sel = document.getElementById('camPick');
+    if (!sel.options.length) {
+      cams.forEach((c, i) => {
+        const o = document.createElement('option');
+        o.value = c.deviceId; o.textContent = c.label || ('摄像头 ' + (i + 1));
+        sel.appendChild(o);
+      });
+      document.getElementById('camPickRow').style.display = 'flex';
+      tips.push('可在上方下拉框手动换设备后重试。');
+    }
+  }
+  if (!window.isSecureContext) tips.push('当前不是安全上下文（file:// 打开属于这种），必须走 http://127.0.0.1:8771/ 。');
+  if (!real.length) {
+    tips.push('没有物理摄像头的三种用法：① 接 USB 摄像头；② 手机当摄像头（OBS + 手机 App 或 Iriun/Camo 虚拟摄像头，<b>先启动推流</b>再点本按钮）；③ 先点“用内置样例图”验收页面与推理链路。');
+  } else {
+    tips.push('设备存在仍打不开：关掉占用摄像头的程序（微信/Teams/相机/其他标签页），在地址栏左侧把摄像头权限设为“允许”，或换 Chrome/Edge 访问 http://127.0.0.1:8771/ 。');
+  }
+  return tips.join('<br>');
+}
+
+document.getElementById('btnStop').onclick = () => {
+  loopOn = false;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  video.srcObject = null;
+  try { fileVid.pause(); } catch (e) {}
+  srcEl = video;
+  statusEl.textContent = '已停止';
+};
+
+document.getElementById('btnWire').onclick = () => { WIRE_WANT = !WIRE_WANT; if (wireMesh) wireMesh.visible = WIRE_WANT; };
+document.getElementById('btnRelock').onclick = async () => {
+  try {
+    const r = await fetch('/api/reset', { cache: 'no-store' });
+    const j = await r.json();
+    statusEl.textContent = j.ok ? '已重置身份锁定：接下来约 30 帧会重新拟合体型' : '重置失败';
+  } catch (e) { statusEl.textContent = '重置失败: ' + e; }
+};
+
+// ---------- 全身模式：GNM v4 BODY + 关节滑杆（无身体位姿模型，摄像头不参与） ----------
+let bodyRot = null, bodyJoints = [];
+
+async function requestBodyMesh() {
+  if (!bodyRot) return;
+  try {
+    const r = await fetch('/api/body/params', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotations: bodyRot }),
+    });
+    const { vertices } = decodePacket(await r.arrayBuffer());
+    applyVertices(vertices);
+  } catch (e) { statusEl.textContent = '全身推理失败: ' + e; }
+}
+
+function buildJointSliders(joints, numJoints) {
+  const box = document.getElementById('bodyCtl');
+  box.innerHTML = '';
+  bodyRot = [];
+  for (let i = 0; i < numJoints; i++) bodyRot.push([0, 0, 0]);
+  const AXES = [['前后(+pitch)', 0], ['左右(+yaw)', 1], ['扭转(+roll)', 2]];
+  joints.forEach(j => {
+    const t = document.createElement('div');
+    t.style.cssText = 'margin:10px 0 2px;color:#9fb0c6;font-size:12px';
+    t.textContent = j.name + '  #' + j.i;
+    box.appendChild(t);
+    AXES.forEach(([label, ax]) => {
+      const lab = document.createElement('label');
+      lab.textContent = label;
+      const val = document.createElement('b');
+      val.textContent = '0°';
+      lab.appendChild(val);
+      const rng = document.createElement('input');
+      rng.type = 'range'; rng.min = -60; rng.max = 60; rng.step = 1; rng.value = 0;
+      let timer = null;
+      rng.oninput = () => {
+        val.textContent = rng.value + '°';
+        bodyRot[j.i][ax] = rng.value * DEG;
+        clearTimeout(timer); timer = setTimeout(requestBodyMesh, 40);   // 滑杆防抖
+      };
+      box.appendChild(lab); box.appendChild(rng);
+    });
+  });
+}
+
+async function switchMode(mode) {
+  if (MODE === mode) return;
+  MODE = mode;
+  loopOn = false;
+  document.getElementById('btnModeHead').className = mode === 'head' ? 'primary' : '';
+  document.getElementById('btnModeBody').className = mode === 'body' ? 'primary' : '';
+  document.getElementById('headCtl').style.display = mode === 'head' ? '' : 'none';
+  document.getElementById('bodyCtl').style.display = mode === 'body' ? '' : 'none';
+  document.getElementById('bodyNote').style.display = mode === 'body' ? '' : 'none';
+  statusEl.textContent = mode === 'body' ? '正在加载 GNM BODY 模型（首次约 3–5 秒）…' : '切回头部模式';
+  await loadTopology(mode === 'body' ? 'body' : 'head');
+  renderer.render(scene, camera);
+  if (mode === 'body') {
+    if (!bodyJoints.length) {
+      const sk = await (await fetch('/api/body/skeleton')).json();
+      // 只挑几条主要的，避免滑杆太多
+      const want = /(neck|^head|spine|chest|shoulder|elbow|wrist|hip|knee|ankle)/i;
+      bodyJoints = sk.joints.filter(j => want.test(j.name)).slice(0, 14);
+      if (!bodyJoints.length) bodyJoints = sk.joints.slice(0, 8);
+      buildJointSliders(bodyJoints, sk.num_joints);
+    }
+    await requestBodyMesh();
+    statusEl.textContent = `全身模式：${bodyJoints.length} 个关节滑杆 · ${bodyRot.length} 关节模型`;
+  } else {
+    const { meta, vertices } = decodePacket(await (await fetch('/api/sample?i=1')).arrayBuffer());
+    SERVER_CANON = ('flip180' in meta);
+    applyVertices(vertices); takeBase(meta);
+    statusEl.textContent = '已回到头部模式';
+  }
+}
+
+document.getElementById('btnModeHead').onclick = () => switchMode('head');
+document.getElementById('btnModeBody').onclick = () => switchMode('body');
+
+document.getElementById('btnSample').onclick = async () => {
+  if (MODE === 'body') { await requestBodyMesh(); return; }
+  const { meta, vertices } = decodePacket(await (await fetch('/api/sample?i=1')).arrayBuffer());
+  SERVER_CANON = ('flip180' in meta);
+  applyVertices(vertices); takeBase(meta);
+  statusEl.textContent = '内置样例 image_01 推理完成';
+};
+
+// 自测：把同一张样例图连发 30 帧，测真实网络+服务端往返（不走摄像头）
+document.getElementById('btnBench').onclick = async () => {
+  try {
+    statusEl.textContent = '自测中：正在下载样例图…';
+    const jpg = await (await fetch('/api/sample.jpg?i=3')).arrayBuffer();
+    const N = 30, ts = [];
+    for (let i = 0; i < N; i++) {
+      const t = performance.now();
+      const r = await fetch('/api/frame' + (i === 0 ? '' : '?detect=0'), {
+        method: 'POST', body: jpg, headers: { 'Content-Type': 'image/jpeg' },
+      });
+      await r.arrayBuffer();
+      ts.push(performance.now() - t);
+    }
+    const s = ts.slice(1).sort((a, b) => a - b);
+    const avg = ts.reduce((a, b) => a + b, 0) / ts.length;
+    statusEl.textContent = `自测 ${N} 帧：首帧 ${ts[0].toFixed(0)} ms，其余均值 ${(s.reduce((a, b) => a + b, 0) / s.length).toFixed(0)} ms，` +
+      `中位 ${s[s.length >> 1].toFixed(0)} ms，最快 ${s[0].toFixed(0)} ms，最慢 ${s[s.length - 1].toFixed(0)} ms → 约 ${(1000 / avg).toFixed(1)} fps`;
+  } catch (e) { statusEl.textContent = '自测失败: ' + e; }
+};
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+// 调试用（不影响功能）
+window.__dbg = { renderer, scene, camera, controls, get geom() { return geom; }, get mesh() { return mesh; } };
+
+(async () => {
+  if (location.protocol === 'file:') return;   // 本地文件模式：上方红框已给指引，不做任何请求
+  try {
+    await loadTopology('head'); resize(); animate();
+    const { meta, vertices } = decodePacket(await (await fetch('/api/sample?i=1')).arrayBuffer());
+    SERVER_CANON = ('flip180' in meta);
+    applyVertices(vertices); takeBase(meta);
+    statusEl.textContent = '已载入内置样例，点“开启摄像头”开始实时跟随';
+  } catch (e) {
+    statusEl.innerHTML = '初始化失败：' + e + '<br>请确认推理服务（8771）在运行，且本页是用 <b>http://127.0.0.1:8771/</b> 打开的。';
+  }
+})();
+</script>
+</body>
+</html>
+

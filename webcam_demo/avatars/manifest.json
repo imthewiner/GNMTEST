@@ -1,0 +1,74 @@
+{
+  "note": "卡通/可适配 3D 角色素材，供 webcam_demo 的重定向实验用。所有数字都是本机解析文件（GLB/VRM 的 JSON chunk + 浏览器运行时统计）得到的实测值，不是估算。morph_channels 是运行时按『网格×通道』统计的总数，比表情语义数多（同一个表情名会拆到多个网格上）。",
+  "models": [
+    {
+      "file": "RobotExpressive.glb",
+      "name": "卡通机器人 · RobotExpressive",
+      "size_kb": 453,
+      "verts": 7214,
+      "joints": 43,
+      "meshes": 19,
+      "skinned_meshes": 4,
+      "animations": 14,
+      "morph_names": ["Angry", "Surprised", "Sad"],
+      "morph_channels": 9,
+      "source": "three.js r134 examples/models/gltf/RobotExpressive",
+      "license": "three.js 示例资源（MIT）",
+      "fit_for": "最快冒烟：43 根骨骼能验头/脊柱/肩肘旋转，Angry/Surprised/Sad 三个 morph 能验表情通道是否真的驱动了几何"
+    },
+    {
+      "file": "VRM1_Constraint_Twist_Sample.vrm",
+      "name": "卡通人物 · VRM1 样例（Fcl 表情）",
+      "size_kb": 10523,
+      "verts": 24951,
+      "joints": 137,
+      "meshes": 13,
+      "skinned_meshes": 13,
+      "animations": 0,
+      "morph_channels": 399,
+      "vrm_version": "VRM 1.0",
+      "expressions_preset": ["neutral", "happy", "angry", "sad", "relaxed", "surprised", "blink", "blinkLeft", "blinkRight", "aa", "ih", "ou", "ee", "oh", "lookUp", "lookDown", "lookLeft", "lookRight"],
+      "source": "pixiv/three-vrm dev 分支 packages/three-vrm/examples/models",
+      "license": "pixiv three-vrm 官方样例（仅测试用）",
+      "fit_for": "首选重定向目标：表情是 VRM 1.0 规范 preset（含 happy/angry/sad/relaxed/surprised/blink/blinkLeft/blinkRight + 5 个口型），有 137 根 humanoid 骨骼，映射表可照规范写死"
+    },
+    {
+      "file": "three-vrm-girl.vrm",
+      "name": "卡通少女 · three-vrm-girl",
+      "size_kb": 5428,
+      "verts": 76159,
+      "joints": 114,
+      "meshes": 17,
+      "skinned_meshes": 17,
+      "animations": 0,
+      "morph_channels": 345,
+      "vrm_version": "VRM 0.x",
+      "expressions_preset": ["neutral", "a", "i", "u", "e", "o", "blink", "blink_l", "blink_r", "angry", "fun", "joy", "sorrow", "lookup", "lookdown", "lookleft", "lookright"],
+      "source": "pixiv/three-vrm v0.6.11 标签同名路径",
+      "license": "pixiv three-vrm 官方样例（仅测试用）",
+      "fit_for": "看视觉效果的参考人形（7.6 万顶点，四个里最重）；VRM 0.x 命名，映射代码要用 0.x 的名字"
+    },
+    {
+      "file": "AnimatedMorphCube.glb",
+      "name": "Morph 基准立方体",
+      "size_kb": 7,
+      "verts": 24,
+      "joints": 0,
+      "morph_channels": 2,
+      "source": "Khronos glTF-Sample-Models",
+      "license": "Khronos 官方测试资源",
+      "fit_for": "只用来排除『加载器/渲染管线坏了』的可能，不是角色"
+    },
+    {
+      "file": "canonical_face_model.obj",
+      "name": "MediaPipe 468 点参考脸",
+      "size_kb": 45,
+      "verts": 468,
+      "joints": 0,
+      "morph_channels": 0,
+      "source": "google-ai-edge/mediapipe modules/face_geometry/data",
+      "license": "Apache-2.0",
+      "fit_for": "不是角色。用来核对 GNM 头部网格与 MediaPipe 关键点索引的对应关系"
+    }
+  ]
+}
