@@ -2,6 +2,10 @@
 
 本机实测跑通的三条路径：① 单张照片 → GNM Head 拟合 → 网格叠加图；② Head 形状模型 → OBJ + 渲染图；③ Body 形状模型 → OBJ + 渲染图。
 
+**本项目快照仓库**：<https://github.com/imthewiner/GNMTEST>（`main` 分支，单一提交，含 `webcam_demo/` 与本地化的 `docs/`；
+证书私钥 `cert.pem/key.pem/cert.pfx` 已在 `.gitignore` 里排除，仓库是 **public**）。
+在另一台机器上拉下来后，改 `gnm-env.ps1` 里的 Python/cache 路径即可复跑。
+
 ## 手动打开（双击即用）
 
 - **入口**：`C:\002data\002gitdata\gnm`（GitHub google/gnm 克隆，已验证 HEAD `69a73d4`）
@@ -49,6 +53,24 @@ cd C:\002data\002gitdata\gnm
 | 官方 Head 交互页（3D Demo） | `http://127.0.0.1:8772/head/index.html#sec5` | 身份/表情/姿态滑杆、Edgeflow/Wireframe/Solid/X-Ray/Cutaway、剖切看眼球牙齿舌头 |
 | 官方 Body 交互页（3D Demo） | `http://127.0.0.1:8772/body/index.html#sec4` | 骨架比例 61 维、body/head/hand 残差、表情、88 关节姿态（A-Pose/T-Pose/Wave/Stride） |
 | 自研摄像头实时 Demo | `http://127.0.0.1:8771/` | 浏览器采集摄像头 → 本机 CPU 跑 GLR+GMR → 实时驱动 GNM Head 网格，另叠加 yaw/pitch/roll/表情滑杆 |
+
+> **默认行为 = 初版基线（第一次跑通摄像头同步的那一版）**：每帧都做人脸检测 + 只发脸部方块 +
+> 顶点直接替换（`(x,-y,-z)` 翻正）+ 姿态不做任何平滑/限幅 + 体型逐帧直传。
+> 想回到「稳定版」用的是 URL 开关，不改默认：
+>
+> | 开关 | 作用 |
+> | --- | --- |
+> | `?v2=1` | 一键开启全部稳定项（ROI 锁定 + 身份锁定 + 朝向规范化 + 顶点插值），即上一轮调的那套 |
+> | `?roi=1` | 只锁 ROI（裁剪框尺度恒定、中心慢跟随） |
+> | `?smooth=0.45&idlock=30` | 只开服务端姿态低通 + 单帧限幅 + 身份锁死 |
+> | `?canon=1` | 只做朝向规范化（用 68 点判定倒置则绕 X 翻 180°） |
+> | `?interp=1` | 只做前端顶点插值（rAF 里按 τ=0.09s 过渡） |
+> | `?fast=1` | 每 3 帧跳过 2 次人脸检测（省 ~80ms，要求提交尺寸恒定） |
+> | `?crop=0` | 改发整帧（默认裁脸） |
+> | `?sm=0.85` | 前端姿态补缝平滑（默认无） |
+>
+> 实测（同一张样例图连发）：默认路径 `flip180` 不出现、往返 **222ms（约 4.5fps）**；`?v2=1` 时
+> `flip180=true`、yaw 与默认差 5.5°（差别来自 ROI 取景变化）。
 
 **一键启动**：双击 `启动-WebDemo.bat`（会起 8772 静态服务 + 8771 推理服务，并打开摄像头 Demo）。
 
